@@ -1,0 +1,2313 @@
+--[[
+    ═══════════════════════════════════════════════════════════════════
+    ⚡ VEYRA LIGHTWEIGHT ALL-IN-ONE v3 ⚡
+    ═══════════════════════════════════════════════════════════════════
+    NEW IN v3:
+    - Opponent Look Lines with TILT-AWARE direction detection
+    - Clean circle cursor (no arrows) rendered natively, positioned higher & bigger
+    - AUTO-SAVE: Every toggle and slider persists between sessions
+    ═══════════════════════════════════════════════════════════════════
+--]]
+
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local UserInputService = game:GetService("UserInputService")
+local VirtualInputManager = game:GetService("VirtualInputManager")
+local GuiService = game:GetService("GuiService")
+local HttpService = game:GetService("HttpService")
+local LocalPlayer = Players.LocalPlayer
+
+while not LocalPlayer do
+    Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+    LocalPlayer = Players.LocalPlayer
+end
+
+local Camera = workspace.CurrentCamera or workspace:WaitForChild("Camera")
+
+-- ═══════════════════════════════════════════════════════════
+-- AUTO-SAVE / LOAD SYSTEM
+-- ═══════════════════════════════════════════════════════════
+local SAVE_FILE = "VeyraMiniv3_settings.json"
+
+local LINE_COLORS = {
+    { name = "Yellow", color = Color3.fromRGB(255, 255, 0) },
+    { name = "Red", color = Color3.fromRGB(255, 60, 60) },
+    { name = "Cyan", color = Color3.fromRGB(0, 230, 255) },
+    { name = "Green", color = Color3.fromRGB(50, 255, 100) },
+    { name = "White", color = Color3.fromRGB(255, 255, 255) },
+    { name = "Purple", color = Color3.fromRGB(200, 80, 255) }
+}
+
+local SAVE_KEYS = {
+    "AutoReceive", "AutoJumpSet", "SmartVolley", "AutoShiftlock", "FreeSpinOnGround",
+    "LockTurnInAir", "JumpTowardsCursor", "HitboxExtender", "ShowHitboxSphere",
+    "HitboxSize", "OpponentLookLines", "LookLineLength", "CursorYScale", "LineColorIdx",
+    "SuperSpike", "SuperSpikeKey", "ReceiveKey", "JumpSetKey", "ShiftlockKey",
+    "ShowStatusIndicator", "StickCursorToCrosshair", "HideRobloxCursor", "GuiToggleKey"
+}
+
+local function saveSettings(settingsTable)
+    pcall(function()
+        if not writefile then return end
+        local data = {}
+        for _, key in ipairs(SAVE_KEYS) do
+            local val = settingsTable[key]
+            if typeof(val) == "EnumItem" then
+                data[key] = val.Name
+            else
+                data[key] = val
+            end
+        end
+        writefile(SAVE_FILE, HttpService:JSONEncode(data))
+    end)
+end
+
+local function loadSettings(settingsTable)
+    pcall(function()
+        if not readfile or not isfile then return end
+        if not isfile(SAVE_FILE) then return end
+        local raw = readfile(SAVE_FILE)
+        local data = HttpService:JSONDecode(raw)
+        for _, key in ipairs(SAVE_KEYS) do
+            if data[key] ~= nil then
+                if key:find("Key") and type(data[key]) == "string" then
+                    local ok, keyEnum = pcall(function() return Enum.KeyCode[data[key]] end)
+                    if ok and keyEnum then
+                        settingsTable[key] = keyEnum
+                    end
+                else
+                    settingsTable[key] = data[key]
+                end
+            end
+        end
+        if settingsTable.LineColorIdx and LINE_COLORS[settingsTable.LineColorIdx] then
+            settingsTable.LookLineColor = LINE_COLORS[settingsTable.LineColorIdx].color
+        end
+    end)
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- CONFIGURATION & SETTINGS
+-- ═══════════════════════════════════════════════════════════
+local Settings = {
+    -- Auto Intercept
+    AutoReceive = true,
+    AutoJumpSet = true,
+    SmartVolley = true,                   -- 1-touch per volley, teammate lockout & court boundary
+    SuperSpike = true,                    -- Sweet Hitbox Spike (100% Charge + BonusPowerLength 3.62)
+    SuperSpikeKey = Enum.KeyCode.X,       -- Customizable toggle keybind for Super Spike
+    ReceiveKey = Enum.KeyCode.B,
+    JumpSetKey = Enum.KeyCode.V,
+    ReachBoost = 6,
+    LastReceiveStamp = 0,
+    LastJumpSetStamp = 0,
+
+    -- Legit Shiftlock & Xbox Cursor (CLEAN DOT ONLY)
+    AutoShiftlock = true,
+    ShiftlockKey = Enum.KeyCode.LeftAlt,
+    HideRobloxCursor = true,
+    StickCursorToCrosshair = false,       -- Kept false to allow free camera turning
+    CursorYScale = 0.36,                  -- HIGHER than middle (0.50 -> 0.36)
+    CursorDotSize = 10,                   -- Clean prominent solid dot (px)
+
+    -- Status Indicator & GUI
+    ShowStatusIndicator = true,           -- Green/Red status circle on top-left of screen
+    GuiToggleKey = Enum.KeyCode.RightControl, -- Keybind to show/hide the GUI menu
+
+    -- Movement & Baiting
+    FreeSpinOnGround = true,
+    LockTurnInAir = false,                -- Default false: pure natural Roblox physics
+    JumpTowardsCursor = false,
+
+    -- Hitbox Extender
+    HitboxExtender = true,
+    ShowHitboxSphere = false,
+    HitboxSize = 10,
+    HitboxColor = Color3.fromRGB(0, 255, 0),
+    HitboxTransparency = 0.8,
+
+    -- Opponent Predict Lines (FROM OLD SCRIPT)
+    OpponentLookLines = true,
+    LookLineLength = 45,
+    LineColorIdx = 1,
+    LookLineColor = Color3.fromRGB(255, 255, 0), -- Neon yellow (exact match to old script value16)
+    LookLineThickness = 0.2,
+    LookLineTransparency = 0.3
+}
+
+-- Load saved settings (overwrites defaults)
+loadSettings(Settings)
+
+-- Global cleanup of any lingering instances from earlier scripts
+pcall(function()
+    for _, name in ipairs({"PredictLine", "PredictPoint", "VeyraLookLine", "VeyraLookDot"}) do
+        for _, obj in ipairs(workspace:GetChildren()) do
+            if obj.Name == name then
+                obj:Destroy()
+            end
+        end
+    end
+end)
+
+-- Volley State Machine
+local VolleyState = {
+    ballId = nil,
+    isArmed = false,
+    lastSide = nil,
+    hasHitThisVolley = false,
+    lastReceiveTime = 0,
+    receiveCompleted = false,
+    teammateReceived = false,
+    teammateReceivedTime = 0,
+    prevBallVelY = 0,
+    enteredOurSideTick = 0
+}
+
+-- Movement / Air State
+local MotionState = {
+    isAirborne = false,
+    lockedYaw = nil,
+    lockedCFrameRotation = nil,
+    lastJumpTick = 0
+}
+
+local lockedPlayerSide = nil
+
+-- Predict Aim line cache (from old script t1.value116)
+local predictLineCache = {}
+
+-- Resolve Interact Remote
+local interactRemote = nil
+pcall(function()
+    local Rep = game:GetService("ReplicatedStorage")
+    local packages = Rep:FindFirstChild("Packages")
+    if packages then
+        local index = packages:FindFirstChild("_Index")
+        if index then
+            -- Direct check for Cobalt snippet path
+            local knitPkg = index:FindFirstChild("sleitnick_knit@1.7.0")
+            if knitPkg and knitPkg:FindFirstChild("knit") then
+                local s = knitPkg.knit:FindFirstChild("Services")
+                if s and s:FindFirstChild("BallService") and s.BallService:FindFirstChild("RF") then
+                    interactRemote = s.BallService.RF:FindFirstChild("Interact")
+                end
+            end
+            if not interactRemote then
+                for _, child in ipairs(index:GetChildren()) do
+                    if child.Name:find("knit") then
+                        local s = child:FindFirstChild("knit") and child.knit:FindFirstChild("Services")
+                        if s and s:FindFirstChild("BallService") and s.BallService:FindFirstChild("RF") then
+                            interactRemote = s.BallService.RF:FindFirstChild("Interact")
+                            break
+                        end
+                    end
+                end
+            end
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- 🔥 SWEET HITBOX SUPER SPIKE HOOK (FROM COBALT TRACE)
+-- ═══════════════════════════════════════════════════════════
+local function modifySpikePayload(data)
+    if not data or type(data) ~= "table" then return end
+    local move = tostring(data.Move or data.Action or "")
+    if move:lower():find("spike") then
+        data.Charge = 1
+        data.ClientCanRunSpecial = true
+        if not data.CustomClient or type(data.CustomClient) ~= "table" then
+            data.CustomClient = {}
+        end
+        data.CustomClient.BonusPowerLength = 3.6175425052642822
+    end
+end
+
+-- Hook __namecall: Whenever user or game spikes, upgrades it to Sweet Hitbox Super Spike
+-- Optimized for ZERO lag: early exits immediately if SuperSpike is disabled, no closure allocations in loop
+pcall(function()
+    if hookmetamethod and newcclosure then
+        local oldNamecall
+        oldNamecall = hookmetamethod(game, "__namecall", newcclosure(function(self, ...)
+            if not Settings.SuperSpike then
+                return oldNamecall(self, ...)
+            end
+
+            local method = getnamecallmethod()
+            if method == "InvokeServer" or method == "invokeServer" or method == "FireServer" or method == "fireServer" then
+                if self == interactRemote or (typeof(self) == "Instance" and self.Name == "Interact") then
+                    local args = { ... }
+                    if type(args[1]) == "table" then
+                        modifySpikePayload(args[1])
+                    end
+                end
+            end
+            return oldNamecall(self, ...)
+        end))
+    end
+end)
+
+-- Hook function directly if interactRemote exists
+pcall(function()
+    if hookfunction and interactRemote and interactRemote:IsA("RemoteFunction") then
+        local oldInvoke
+        oldInvoke = hookfunction(interactRemote.InvokeServer, function(self, ...)
+            if Settings.SuperSpike then
+                local args = { ... }
+                if type(args[1]) == "table" then
+                    modifySpikePayload(args[1])
+                end
+            end
+            return oldInvoke(self, ...)
+        end)
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- CORE UTILITIES (WITH ZERO-LAG CACHING)
+-- ═══════════════════════════════════════════════════════════
+local cachedHum = nil
+local cachedHrp = nil
+
+local function getCharacterParts()
+    if cachedHum and cachedHum.Parent and cachedHrp and cachedHrp.Parent then
+        return cachedHum, cachedHrp
+    end
+    local char = LocalPlayer.Character
+    if not char then return nil, nil end
+    cachedHum = char:FindFirstChildOfClass("Humanoid")
+    cachedHrp = char:FindFirstChild("HumanoidRootPart")
+    return cachedHum, cachedHrp
+end
+
+local cachedBallModel = nil
+local cachedBallPart = nil
+local lastBallScanTime = 0
+
+local function getActiveBall()
+    -- Fast path: if cached ball is valid and still in workspace, return immediately (0.0001ms)
+    if cachedBallPart and cachedBallPart.Parent and cachedBallModel and cachedBallModel.Parent then
+        return { model = cachedBallModel, part = cachedBallPart }
+    end
+
+    local now = os.clock()
+    -- Rescan throttle (at most 5 times/sec when looking for new ball)
+    if (now - lastBallScanTime) < 0.18 then
+        return nil
+    end
+    lastBallScanTime = now
+
+    local _, hrp = getCharacterParts()
+    if not hrp then return nil end
+
+    local closestBall = nil
+    local closestDist = math.huge
+
+    for _, child in ipairs(workspace:GetChildren()) do
+        local name = tostring(child.Name or "")
+        if (name:find("CLIENT_BALL") or name:find("BALL") or child:GetAttribute("Ball")) and child:IsA("Model") then
+            local bp = child:FindFirstChildWhichIsA("BasePart")
+            if not bp then
+                for _, d in ipairs(child:GetDescendants()) do
+                    if d:IsA("BasePart") and d.Name ~= "ExtendedHitbox" then
+                        bp = d
+                        break
+                    end
+                end
+            end
+            if bp then
+                local dist = (bp.Position - hrp.Position).Magnitude
+                if dist < closestDist then
+                    closestDist = dist
+                    closestBall = { model = child, part = bp }
+                end
+            end
+        end
+    end
+
+    if closestBall then
+        cachedBallModel = closestBall.model
+        cachedBallPart = closestBall.part
+    else
+        cachedBallModel = nil
+        cachedBallPart = nil
+    end
+
+    return closestBall
+end
+
+-- Computes the pure horizontal look heading from the camera / Xbox crosshair
+local function getCursorDirection()
+    local cam = workspace.CurrentCamera or Camera
+    if not cam then return Vector3.new(0, 0, -1) end
+
+    local look = cam.CFrame.LookVector
+    local flatDir = Vector3.new(look.X, 0, look.Z)
+    if flatDir.Magnitude > 0.0001 then
+        return flatDir.Unit
+    end
+    return Vector3.new(0, 0, -1)
+end
+
+-- Keeps the real mouse cursor glued to where the Xbox crosshair is at
+local snapCursorCache = { insetY = 0, insetChecked = false }
+local function snapMouseToCrosshair()
+    local cam = workspace.CurrentCamera or Camera
+    if not cam then return end
+    local vp = cam.ViewportSize
+    local targetX = vp.X * 0.5
+    local targetY = vp.Y * (Settings.CursorYScale or 0.36)
+
+    -- VirtualInputManager (native Roblox engine event)
+    pcall(function()
+        local VIM = game:GetService("VirtualInputManager")
+        if VIM then
+            VIM:SendMouseMoveEvent(targetX, targetY, game)
+        end
+    end)
+
+    -- Executor mousemoveabs (moves OS cursor in client window)
+    if mousemoveabs then
+        if not snapCursorCache.insetChecked then
+            local ok, inset = pcall(function() return GuiService:GetGuiInset() end)
+            snapCursorCache.insetY = (ok and inset) and inset.Y or 0
+            snapCursorCache.insetChecked = true
+        end
+        pcall(function()
+            mousemoveabs(targetX, targetY + snapCursorCache.insetY)
+        end)
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- 📦 HITBOX EXTENDER LOGIC
+-- ═══════════════════════════════════════════════════════════
+local function updateHitboxes()
+    if not Settings.HitboxExtender then return end
+    local size = Settings.HitboxSize or 10
+    local currentTransparency = Settings.ShowHitboxSphere and Settings.HitboxTransparency or 1.0
+
+    for _, child in pairs(workspace:GetChildren()) do
+        local name = tostring(child.Name or "")
+        if (name:find("CLIENT_BALL") or name:find("BALL") or child:GetAttribute("Ball")) and child:IsA("Model") then
+            local basePart = child:FindFirstChildWhichIsA("BasePart")
+            if not basePart then
+                for _, desc in pairs(child:GetDescendants()) do
+                    if desc:IsA("BasePart") and desc.Name ~= "ExtendedHitbox" then
+                        basePart = desc
+                        break
+                    end
+                end
+            end
+
+            if basePart then
+                local ext = child:FindFirstChild("ExtendedHitbox")
+                if ext and ext:IsA("BasePart") then
+                    ext.Size = Vector3.new(size, size, size)
+                    ext.Color = Settings.HitboxColor
+                    ext.Transparency = currentTransparency
+                    ext.CFrame = basePart.CFrame
+                else
+                    local part = Instance.new("Part")
+                    part.Name = "ExtendedHitbox"
+                    part.Size = Vector3.new(size, size, size)
+                    part.Transparency = currentTransparency
+                    part.Color = Settings.HitboxColor
+                    part.Material = Enum.Material.ForceField
+                    part.CanCollide = false
+                    part.CanTouch = true
+                    part.Massless = true
+                    part.Anchored = false
+                    part.Shape = Enum.PartType.Ball
+                    part.CFrame = basePart.CFrame
+                    part.Parent = child
+
+                    local weld = Instance.new("WeldConstraint")
+                    weld.Part0 = basePart
+                    weld.Part1 = part
+                    weld.Parent = part
+                end
+            end
+        end
+    end
+end
+
+local function removeHitboxes()
+    for _, child in pairs(workspace:GetChildren()) do
+        if child:IsA("Model") and (child.Name:find("CLIENT_BALL") or child.Name:find("BALL") or child:GetAttribute("Ball")) then
+            local ext = child:FindFirstChild("ExtendedHitbox")
+            if ext then
+                ext:Destroy()
+            end
+        end
+    end
+end
+
+workspace.ChildAdded:Connect(function(child)
+    if Settings.HitboxExtender then
+        task.defer(function()
+            updateHitboxes()
+        end)
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- 👁️ PREDICT AIM / OPPONENT LOOK LINES (EXACT OG SCRIPT ONLY)
+-- ═══════════════════════════════════════════════════════════
+local function removePredictLine(player)
+    if predictLineCache[player] then
+        if predictLineCache[player].Line then
+            pcall(function() predictLineCache[player].Line:Destroy() end)
+        end
+        if predictLineCache[player].Point then
+            pcall(function() predictLineCache[player].Point:Destroy() end)
+        end
+        predictLineCache[player] = nil
+    end
+end
+
+local function removeAllPredictLines()
+    for _, v in pairs(predictLineCache) do
+        if v then
+            if v.Line then pcall(function() v.Line:Destroy() end) end
+            if v.Point then pcall(function() v.Point:Destroy() end) end
+        end
+    end
+    predictLineCache = {}
+end
+
+local function createPredictLine(player)
+    local Character = player.Character
+    if not Character then return end
+
+    local HumanoidRootPart = Character:FindFirstChild("HumanoidRootPart")
+    local Head = Character:FindFirstChild("Head")
+    if not HumanoidRootPart or not Head then return end
+
+    if predictLineCache[player] then
+        if predictLineCache[player].Line then
+            predictLineCache[player].Line:Destroy()
+        end
+        if predictLineCache[player].Point then
+            predictLineCache[player].Point:Destroy()
+        end
+        predictLineCache[player] = nil
+    end
+
+    local len = Settings.LookLineLength or 45
+    local color = Settings.LookLineColor or Color3.fromRGB(255, 255, 0)
+
+    local Unit = HumanoidRootPart.CFrame.LookVector.Unit
+    local Part = Instance.new("Part")
+    Part.Name = "PredictLine"
+    Part.Anchored = true
+    Part.CanCollide = false
+    Part.Material = Enum.Material.Neon
+    Part.Color = color
+    Part.Size = Vector3.new(0.2, 0.2, len)
+    Part.Transparency = 0.3
+
+    local v335 = Head.Position + Vector3.new(0, 1, 0)
+    local v336 = v335 + Unit * len
+    local v337 = (v335 + v336) / 2
+
+    Part.CFrame = CFrame.lookAt(v337, v336)
+    Part.Parent = workspace
+
+    local Part2 = Instance.new("Part")
+    Part2.Name = "PredictPoint"
+    Part2.Anchored = true
+    Part2.CanCollide = false
+    Part2.Material = Enum.Material.Neon
+    Part2.Color = color
+    Part2.Size = Vector3.new(1, 1, 1)
+    Part2.Shape = Enum.PartType.Ball
+    Part2.Transparency = 0.3
+    Part2.Position = v336
+    Part2.Parent = workspace
+
+    predictLineCache[player] = {
+        Line = Part,
+        Point = Part2
+    }
+end
+
+local function updatePredictLine(player)
+    local Character = player.Character
+    if not Character then return end
+
+    local HumanoidRootPart = Character:FindFirstChild("HumanoidRootPart")
+    local Head = Character:FindFirstChild("Head")
+    if not HumanoidRootPart or not Head then return end
+
+    if predictLineCache[player] then
+        local len = Settings.LookLineLength or 45
+        local color = Settings.LookLineColor or Color3.fromRGB(255, 255, 0)
+
+        local Unit = HumanoidRootPart.CFrame.LookVector.Unit
+        local v359 = Head.Position + Vector3.new(0, 1, 0)
+        local v360 = v359 + Unit * len
+        local v361 = (v359 + v360) / 2
+
+        if predictLineCache[player].Line then
+            predictLineCache[player].Line.Size = Vector3.new(0.2, 0.2, len)
+            predictLineCache[player].Line.CFrame = CFrame.lookAt(v361, v360)
+            predictLineCache[player].Line.Color = color
+        end
+
+        if predictLineCache[player].Point then
+            predictLineCache[player].Point.Position = v360
+            predictLineCache[player].Point.Color = color
+        end
+    end
+end
+
+local function updatePredictLines()
+    if not Settings.OpponentLookLines then
+        removeAllPredictLines()
+        return
+    end
+
+    pcall(function()
+        for _, player in pairs(Players:GetPlayers()) do
+            local v802
+            if player == LocalPlayer then
+                v802 = false
+            else
+                local myTeam = LocalPlayer.Team
+                local theirTeam = player.Team
+                v802 = not (myTeam and theirTeam) or (myTeam ~= theirTeam)
+            end
+
+            if v802 then
+                if not predictLineCache[player] then
+                    createPredictLine(player)
+                else
+                    updatePredictLine(player)
+                end
+            else
+                removePredictLine(player)
+            end
+        end
+    end)
+end
+
+Players.PlayerRemoving:Connect(function(player)
+    removePredictLine(player)
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- COURT SIDE DETECTION (FROM VEYRA OG AUTO-CORNER & PHYSICS ENGINE)
+-- ═══════════════════════════════════════════════════════════
+local cachedNetPart = nil
+local cachedNetPos = nil
+local lastNetLookup = 0
+local cachedCourtBounds = nil
+local lastCourtLookup = 0
+
+local function getBallId(inst)
+    if not inst then return nil end
+    local num = tonumber(tostring(inst.Name):match("(%d+)"))
+    if num then return num end
+    local attr = inst:GetAttribute("BallId") or inst:GetAttribute("Id")
+    if attr then return tonumber(attr) or tostring(attr) end
+    return tostring(inst:GetFullName())
+end
+
+-- Official OG Auto-Corner bounds lookup (ReplicatedStorage.Common.Physics + Map.Court)
+local function getPhysicsCourtBounds()
+    local now = os.clock()
+    if cachedCourtBounds and (now - lastCourtLookup) < 10.0 then
+        return cachedCourtBounds.center, cachedCourtBounds.halfSize, cachedCourtBounds.courtPart
+    end
+    lastCourtLookup = now
+
+    -- 1. Try ReplicatedStorage.Common.Physics._getCourtlines (from OG Auto-Corner)
+    local ok, physics = pcall(require, game:GetService("ReplicatedStorage").Common.Physics)
+    if ok and physics and physics._getCourtlines then
+        local ok2, courtLines = pcall(physics._getCourtlines)
+        if ok2 and courtLines and courtLines:IsA("BasePart") then
+            cachedCourtBounds = {
+                center = courtLines.Position,
+                halfSize = courtLines.Size * 0.5,
+                courtPart = courtLines
+            }
+            return cachedCourtBounds.center, cachedCourtBounds.halfSize, cachedCourtBounds.courtPart
+        end
+    end
+
+    -- 2. Fallback: workspace.Map.Court
+    local map = workspace:FindFirstChild("Map")
+    local court = map and map:FindFirstChild("Court")
+    if court and court:IsA("BasePart") then
+        cachedCourtBounds = {
+            center = court.Position,
+            halfSize = court.Size * 0.5 - Vector3.new(1, 0, 1),
+            courtPart = court
+        }
+        return cachedCourtBounds.center, cachedCourtBounds.halfSize, cachedCourtBounds.courtPart
+    end
+
+    return nil, nil, nil
+end
+
+local function getNetPart()
+    local now = os.clock()
+    if cachedNetPart and cachedNetPart.Parent and (now - lastNetLookup) < 5.0 then
+        return cachedNetPart
+    end
+    lastNetLookup = now
+
+    -- 1. Try Map.BallCollideOnly.Net (OG path)
+    local map = workspace:FindFirstChild("Map")
+    local ballCollide = map and map:FindFirstChild("BallCollideOnly")
+    local net = ballCollide and ballCollide:FindFirstChild("Net")
+
+    -- 2. Fallback: search workspace
+    if not net then
+        net = workspace:FindFirstChild("Net", true)
+    end
+
+    if net and net:IsA("BasePart") then
+        cachedNetPart = net
+        cachedNetPos = net.Position
+        return cachedNetPart
+    end
+    cachedNetPart = nil
+    cachedNetPos = nil
+    return nil
+end
+
+local function isBallOnEnemySide(ballPos, hrp)
+    local net = getNetPart()
+    local courtPos, courtHalf = getPhysicsCourtBounds()
+    local dividingPos = (net and net.Position) or courtPos
+    if not dividingPos then return false end
+
+    local isAxisZ = true
+    if net then
+        isAxisZ = (net.Size.X >= net.Size.Z)
+    elseif courtHalf then
+        isAxisZ = (courtHalf.Z >= courtHalf.X)
+    end
+
+    if isAxisZ then
+        local mySide = (hrp.Position.Z >= dividingPos.Z) and 1 or -1
+        local ballDistFromNet = (ballPos.Z - dividingPos.Z) * mySide
+        -- Ball must be >2 studs past net midplane on enemy side to count as "Enemy" (net has physical width)
+        return ballDistFromNet < -2.0
+    else
+        local mySide = (hrp.Position.X >= dividingPos.X) and 1 or -1
+        local ballDistFromNet = (ballPos.X - dividingPos.X) * mySide
+        return ballDistFromNet < -2.0
+    end
+end
+
+local function getCourtSide(ballPos)
+    local _, hrp = getCharacterParts()
+    if not hrp then return "Ours" end
+
+    if isBallOnEnemySide(ballPos, hrp) then
+        return "Enemy"
+    end
+    return "Ours"
+end
+
+local function canHitBall(child, basePart, isJumpSet)
+    if not child or not basePart then return false end
+
+    local _, hrp = getCharacterParts()
+    if not hrp then return false end
+
+    -- Absolute rule: Never hit or jumpset a ball that is on the enemy's side of the net!
+    local ballPos = basePart.Position
+    if isBallOnEnemySide(ballPos, hrp) then
+        return false
+    end
+
+    -- If SmartVolley is toggled OFF, allow all hits on our side
+    if not Settings.SmartVolley then
+        return true
+    end
+
+    local now = os.clock()
+
+    -- For Auto Receive: don't double-receive if you already hit or if teammate received
+    if not isJumpSet then
+        if VolleyState.hasHitThisVolley or (now - VolleyState.lastReceiveTime < 2.0) then
+            return false
+        end
+        if VolleyState.teammateReceived or (now - VolleyState.teammateReceivedTime < 2.0) then
+            return false
+        end
+    end
+
+    return true
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- VOLLEY STATE TRACKING (WITH MULTI-METHOD TEAMMATE DETECTION)
+-- ═══════════════════════════════════════════════════════════
+local statusBadgeRef = nil
+
+local function updateVolleyState()
+    local _, hrp = getCharacterParts()
+    if not hrp then return end
+
+    local ballPart = nil
+    local closestDist = math.huge
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("Model") and (child.Name:find("CLIENT_BALL") or child.Name:find("BALL") or child:GetAttribute("Ball")) then
+            local bp = child:FindFirstChildWhichIsA("BasePart")
+            if bp then
+                local d = (bp.Position - hrp.Position).Magnitude
+                if d < closestDist then
+                    closestDist = d
+                    ballPart = bp
+                end
+            end
+        end
+    end
+
+    if not ballPart then
+        if statusBadgeRef then
+            statusBadgeRef.Text = "BALL: NONE"
+            statusBadgeRef.TextColor3 = Color3.fromRGB(150, 155, 170)
+        end
+        return
+    end
+
+    local ballModel = ballPart:FindFirstAncestorOfClass("Model") or ballPart.Parent
+    local ballPos = ballPart.Position
+    local ballVel = ballPart.AssemblyLinearVelocity or ballPart.Velocity or Vector3.zero
+    local currentSide = getCourtSide(ballPos)
+    local ballId = getBallId(ballModel or ballPart)
+
+    local now = os.clock()
+
+    -- Reset state when a completely new ball appears
+    if VolleyState.ballId ~= ballId then
+        VolleyState.ballId = ballId
+        VolleyState.lastSide = currentSide
+        VolleyState.isArmed = (currentSide == "Enemy")
+        VolleyState.enteredOurSideTick = (currentSide == "Ours") and now or 0
+        VolleyState.hasHitThisVolley = false
+        VolleyState.receiveCompleted = false
+        VolleyState.lastReceiveTime = 0
+        VolleyState.teammateReceived = false
+        VolleyState.teammateReceivedTime = 0
+        VolleyState.prevBallVelY = ballVel.Y
+        return
+    end
+
+    -- Only auto-clear hasHitThisVolley via ball-side transitions (see enemy block below).
+    -- Do NOT clear it by time while ball is still on our side — that causes false JumpSet triggers.
+    -- Only clear the teammate flag by time (it's used to allow jumpset, not block it)
+    if VolleyState.teammateReceived and (now - VolleyState.teammateReceivedTime > 4.0) then
+        VolleyState.teammateReceived = false
+    end
+
+    if currentSide == "Enemy" then
+        -- Ball crossed to enemy side — reset for the next incoming volley
+        -- Require 1.5s buffer to avoid false resets from net-grazing balls
+        if (now - VolleyState.lastReceiveTime > 1.5) and (now - VolleyState.teammateReceivedTime > 1.5) and (now - Settings.LastJumpSetStamp > 1.5) then
+            VolleyState.isArmed = true
+            VolleyState.lastSide = "Enemy"
+            VolleyState.hasHitThisVolley = false
+            VolleyState.receiveCompleted = false
+            VolleyState.teammateReceived = false
+            VolleyState.enteredOurSideTick = 0
+        end
+    else
+        -- Ball is on OUR side
+        if VolleyState.lastSide == "Enemy" or VolleyState.enteredOurSideTick == 0 then
+            VolleyState.lastSide = "Ours"
+            VolleyState.enteredOurSideTick = now
+        end
+
+        local velY = ballVel.Y
+        local deltaY = velY - (VolleyState.prevBallVelY or 0)
+        local distToMe = (hrp.Position - ballPos).Magnitude
+
+        -- LOCAL PLAYER contact detection: upward velocity impulse while we are right next to ball
+        -- This catches manual receives/sets that bypass auto-receive (hasHitThisVolley stays false otherwise)
+        if not VolleyState.hasHitThisVolley and distToMe < 9 and deltaY > 3.5 and velY > 1 then
+            VolleyState.hasHitThisVolley = true
+            VolleyState.lastReceiveTime = now
+        end
+
+        -- Teammate upward bump detection (ultra-reliable multi-method)
+        -- Only run if WE haven't hit it yet this volley
+        if not VolleyState.hasHitThisVolley and not VolleyState.teammateReceived then
+            local mySide = getCourtSide(hrp.Position)
+
+            for _, player in ipairs(Players:GetPlayers()) do
+                if player ~= LocalPlayer and player.Character then
+                    local isTeammate = false
+                    if LocalPlayer.Team and player.Team then
+                        isTeammate = (player.Team == LocalPlayer.Team)
+                    end
+                    local pRoot = player.Character:FindFirstChild("HumanoidRootPart")
+                    if pRoot then
+                        if not isTeammate then
+                            isTeammate = (getCourtSide(pRoot.Position) == mySide)
+                        end
+
+                        if isTeammate then
+                            local tDist = (pRoot.Position - ballPos).Magnitude
+
+                            -- Method 1: Teammate contact proximity (< 7.5 studs) with upward motion or bounce
+                            if tDist < 7.5 and (velY > 2 or deltaY > 3.5) then
+                                VolleyState.teammateReceived = true
+                                VolleyState.teammateReceivedTime = now
+                                break
+                            end
+
+                            -- Method 2: Teammate within 14 studs and noticeable upward velocity jump
+                            if tDist < 14.0 and deltaY > 5.5 and velY > 4 and distToMe > 4.5 then
+                                VolleyState.teammateReceived = true
+                                VolleyState.teammateReceivedTime = now
+                                break
+                            end
+
+                            -- Method 3: Ball is rising and closer to teammate than to us
+                            if velY > 7 and tDist < 12 and tDist < distToMe * 0.75 then
+                                VolleyState.teammateReceived = true
+                                VolleyState.teammateReceivedTime = now
+                                break
+                            end
+                        end
+                    end
+                end
+            end
+
+            -- Method 4: Strong upward impulse regardless of player checks
+            if not VolleyState.teammateReceived and deltaY > 12 and velY > 12 and distToMe > 5.0 then
+                VolleyState.teammateReceived = true
+                VolleyState.teammateReceivedTime = now
+            end
+        end
+    end
+
+    VolleyState.prevBallVelY = ballVel.Y
+
+    if statusBadgeRef then
+        if VolleyState.hasHitThisVolley or VolleyState.receiveCompleted then
+            statusBadgeRef.Text = "STATUS: REC LOCKED"
+            statusBadgeRef.TextColor3 = Color3.fromRGB(255, 110, 110)
+        elseif VolleyState.teammateReceived then
+            statusBadgeRef.Text = "STATUS: TEAMMATE REC"
+            statusBadgeRef.TextColor3 = Color3.fromRGB(255, 210, 75)
+        elseif currentSide == "Enemy" then
+            statusBadgeRef.Text = "STATUS: ENEMY SIDE"
+            statusBadgeRef.TextColor3 = Color3.fromRGB(150, 155, 170)
+        else
+            statusBadgeRef.Text = "STATUS: READY"
+            statusBadgeRef.TextColor3 = Color3.fromRGB(80, 255, 140)
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- INPUT DISPATCH (INSTANT M1 & E WITH REMOTE BACKUP)
+-- ═══════════════════════════════════════════════════════════
+local function executeReceive(ballModel, basePart, extendedHitbox)
+    local now = os.clock()
+    if (now - Settings.LastReceiveStamp) < 0.25 then return end
+    Settings.LastReceiveStamp = now
+
+    if VolleyState then
+        VolleyState.hasHitThisVolley = true
+        VolleyState.receiveCompleted = true
+        VolleyState.lastReceiveTime = now
+        VolleyState.isArmed = false
+    end
+
+    -- Instant M1 click via VirtualInputManager
+    task.spawn(function()
+        pcall(function()
+            local mouseLocation = UserInputService:GetMouseLocation()
+            local mx = (mouseLocation and mouseLocation.X > 0) and mouseLocation.X or (Camera.ViewportSize.X * 0.5)
+            local my = (mouseLocation and mouseLocation.Y > 0) and mouseLocation.Y or (Camera.ViewportSize.Y * (Settings.CursorYScale or 0.36))
+
+            VirtualInputManager:SendMouseButtonEvent(mx, my, 0, true, game, 1)
+            task.wait(0.015)
+            VirtualInputManager:SendMouseButtonEvent(mx, my, 0, false, game, 1)
+        end)
+    end)
+
+    -- Remote invoke backup (if interactRemote exists)
+    if interactRemote then
+        task.spawn(function()
+            pcall(function()
+                local _, hrp = getCharacterParts()
+                if not hrp then return end
+                local lookVec = hrp.CFrame.LookVector
+                local ballId = getBallId(ballModel or basePart)
+                local payload = {
+                    Move = "Receive",
+                    Action = "Receive",
+                    Charge = 1,
+                    LookVector = lookVec,
+                    TiltDirection = lookVec,
+                    MoveDirection = lookVec,
+                    From = "Client",
+                    SpecialCharge = 1e-06,
+                    BallId = tonumber(ballId) or ballId,
+                    Timestamp = os.clock()
+                }
+                if interactRemote:IsA("RemoteFunction") then
+                    interactRemote:InvokeServer(payload)
+                else
+                    interactRemote:FireServer(payload)
+                end
+            end)
+        end)
+    end
+end
+
+local function executeJumpSet(ballModel, basePart, extendedHitbox)
+    local now = os.clock()
+    if (now - Settings.LastJumpSetStamp) < 0.28 then return end
+    Settings.LastJumpSetStamp = now
+
+    if VolleyState then
+        VolleyState.hasHitThisVolley = true
+        VolleyState.isArmed = false
+    end
+
+    -- Instant E key press via VirtualInputManager (0 delay)
+    task.spawn(function()
+        pcall(function()
+            VirtualInputManager:SendKeyEvent(true, Enum.KeyCode.E, false, game)
+            task.wait(0.02)
+            VirtualInputManager:SendKeyEvent(false, Enum.KeyCode.E, false, game)
+        end)
+    end)
+
+    -- Remote invoke backup (if interactRemote exists)
+    if interactRemote then
+        task.spawn(function()
+            pcall(function()
+                local _, hrp = getCharacterParts()
+                if not hrp then return end
+                local lookVec = hrp.CFrame.LookVector
+                local ballId = getBallId(ballModel or basePart)
+                local payload = {
+                    Move = "JumpSet",
+                    Action = "JumpSet",
+                    Charge = 1,
+                    LookVector = lookVec,
+                    TiltDirection = lookVec,
+                    MoveDirection = lookVec,
+                    From = "Client",
+                    SpecialCharge = 1e-06,
+                    BallId = tonumber(ballId) or ballId,
+                    Timestamp = os.clock()
+                }
+                if interactRemote:IsA("RemoteFunction") then
+                    interactRemote:InvokeServer(payload)
+                else
+                    interactRemote:FireServer(payload)
+                end
+            end)
+        end)
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- REWORKED INTERCEPT CHECK LOOPS (ZERO LAG, ADAPTIVE PREDICTION)
+-- ═══════════════════════════════════════════════════════════
+local function checkAutoReceive()
+    if not Settings.AutoReceive then return end
+
+    local now = os.clock()
+    if (now - Settings.LastReceiveStamp) < 0.25 then return end
+
+    -- HARD LOCKOUT: If we already received this volley, or teammate received, do not receive again
+    if VolleyState.hasHitThisVolley or VolleyState.receiveCompleted or (now - VolleyState.lastReceiveTime < 3.0) then
+        return
+    end
+    if VolleyState.teammateReceived or (now - VolleyState.teammateReceivedTime < 3.0) then
+        return
+    end
+
+    local hum, hrp = getCharacterParts()
+    if not hum or not hrp or hum.Health <= 0 then return end
+
+    -- Grounded only for Receive!
+    local state = hum:GetState()
+    if state == Enum.HumanoidStateType.Jumping or state == Enum.HumanoidStateType.Freefall or hum.FloorMaterial == Enum.Material.Air then
+        return
+    end
+
+    local myPos = hrp.Position
+    local myVel = hrp.AssemblyLinearVelocity
+
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("Model") and (child.Name:find("CLIENT_BALL") or child.Name:find("BALL") or child:GetAttribute("Ball")) then
+            local basePart = child:FindFirstChildWhichIsA("BasePart")
+            if basePart then
+                if not canHitBall(child, basePart, false) then
+                    continue
+                end
+
+                local extendedHitbox = child:FindFirstChild("ExtendedHitbox")
+                local targetPart = extendedHitbox or basePart
+                local hitboxRadius = 3.5
+
+                if extendedHitbox and extendedHitbox:IsA("BasePart") then
+                    hitboxRadius = math.max(extendedHitbox.Size.X, extendedHitbox.Size.Y, extendedHitbox.Size.Z) * 0.5
+                elseif Settings.HitboxExtender and Settings.HitboxSize and Settings.HitboxSize > 0 then
+                    hitboxRadius = math.max(Settings.HitboxSize * 0.5, 3.5)
+                end
+
+                local ballPos = targetPart.Position
+                local ballVel = basePart.AssemblyLinearVelocity or basePart.Velocity or Vector3.zero
+                local toBall = ballPos - myPos
+                local dist = toBall.Magnitude
+
+                -- Physical reach + reach boost
+                local reach = math.max(hitboxRadius + 6, 16) + (Settings.ReachBoost or 0)
+
+                local trigger = false
+                if dist <= reach then
+                    trigger = true
+                else
+                    -- Correct 3D relative closing speed
+                    local relVel = ballVel - myVel
+                    local closingSpeed = -toBall:Dot(relVel) / math.max(dist, 0.001)
+
+                    local horizDist = Vector2.new(ballPos.X - myPos.X, ballPos.Z - myPos.Z).Magnitude
+                    local floorY = myPos.Y - 2.8
+                    local heightAboveFloor = ballPos.Y - floorY
+
+                    -- Prediction 1: High-speed incoming ball with speed tiers
+                    if closingSpeed > 8 then
+                        local timeToReach = (dist - reach) / closingSpeed
+                        local maxTime = (closingSpeed > 60 and 0.32) or (closingSpeed > 35 and 0.25) or 0.18
+                        local maxDist = (closingSpeed > 60 and 60) or (closingSpeed > 35 and 48) or 36
+
+                        if timeToReach <= maxTime and dist <= maxDist then
+                            trigger = true
+                        end
+                    end
+
+                    -- Prediction 2: Pre-Floor Intercept (Never let the ball hit the floor!)
+                    if not trigger and ballVel.Y < -3 and horizDist <= (reach + 8) and dist <= 36 then
+                        local timeToFloor = heightAboveFloor / math.max(-ballVel.Y, 1)
+                        if timeToFloor <= 0.35 or heightAboveFloor <= 5.5 then
+                            trigger = true
+                        end
+                    end
+
+                    -- Prediction 3: Ball in horizontal proximity and not rising fast
+                    if not trigger and horizDist <= (reach + 2) and dist <= 28 then
+                        trigger = true
+                    end
+                end
+
+                if trigger then
+                    executeReceive(child, basePart, extendedHitbox)
+                    return
+                end
+            end
+        end
+    end
+end
+
+local function checkAutoJumpSet()
+    if not Settings.AutoJumpSet then return end
+
+    local now = os.clock()
+    if (now - Settings.LastJumpSetStamp) < 0.28 then return end
+
+    -- HARD LOCKOUT: If we already hit the ball this volley (receive OR prior jumpset), don't fire again
+    if VolleyState.hasHitThisVolley then return end
+
+    local hum, hrp = getCharacterParts()
+    if not hum or not hrp or hum.Health <= 0 then return end
+
+    -- Must be airborne for Jump Set!
+    local state = hum:GetState()
+    local inAir = (state == Enum.HumanoidStateType.Jumping
+                or state == Enum.HumanoidStateType.Freefall
+                or hum.FloorMaterial == Enum.Material.Air)
+    if not inAir and math.abs(hrp.AssemblyLinearVelocity.Y) > 2.0 then
+        inAir = true
+    end
+
+    if not inAir then return end
+
+    -- Use HumanoidRootPart for distance (matches where game hitbox registers contact)
+    local myPos = hrp.Position
+
+    for _, child in ipairs(workspace:GetChildren()) do
+        if child:IsA("Model") and (child.Name:find("CLIENT_BALL") or child.Name:find("BALL") or child:GetAttribute("Ball")) then
+            local basePart = child:FindFirstChildWhichIsA("BasePart")
+            if basePart then
+                local ballPos = basePart.Position
+
+                -- STRICT ENEMY SIDE CHECK: Ball must be on our side of the net (>2 studs buffer)
+                if isBallOnEnemySide(ballPos, hrp) then
+                    continue
+                end
+
+                local extendedHitbox = child:FindFirstChild("ExtendedHitbox")
+
+                local hitboxRadius = 3.5
+                if extendedHitbox and extendedHitbox:IsA("BasePart") then
+                    hitboxRadius = math.max(extendedHitbox.Size.X, extendedHitbox.Size.Y, extendedHitbox.Size.Z) * 0.5
+                elseif Settings.HitboxExtender and Settings.HitboxSize and Settings.HitboxSize > 0 then
+                    hitboxRadius = math.max(Settings.HitboxSize * 0.5, 3.5)
+                end
+
+                -- OG veyra reach formula: max(hitboxRadius + 4, 14) + ReachBoost
+                local reach = math.max(hitboxRadius + 4, 14) + (Settings.ReachBoost or 0)
+                local dist = (ballPos - myPos).Magnitude
+
+                -- 0 DELAY: Fire the instant ball enters reach sphere
+                if dist <= reach then
+                    executeJumpSet(child, basePart, extendedHitbox)
+                    return
+                end
+            end
+        end
+    end
+end
+
+-- ═══════════════════════════════════════════════════════════
+-- 🎯 LEGIT SHIFTLOCK (WITH XBOX CROSSHAIR RETICLE)
+-- ═══════════════════════════════════════════════════════════
+local CursorFrame = nil
+local MainFrame = nil
+local mouseLockController = nil
+local autoShiftLockActive = false
+local lastShiftLockToggleTick = 0
+local lockMethodKnown = nil -- nil = untested, "current" or "center"
+
+local function getMouseLockController()
+    if mouseLockController then return mouseLockController end
+    pcall(function()
+        local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts") or LocalPlayer:WaitForChild("PlayerScripts", 2)
+        if playerScripts then
+            local pm = playerScripts:FindFirstChild("PlayerModule")
+            if pm then
+                local required = require(pm)
+                if required and required.GetCameras then
+                    local cams = required:GetCameras()
+                    if cams and cams.activeMouseLockController then
+                        mouseLockController = cams.activeMouseLockController
+                        pcall(function()
+                            mouseLockController.cursorImage = "rbxassetid://0"
+                        end)
+                    end
+                end
+            end
+        end
+    end)
+    return mouseLockController
+end
+
+task.spawn(function()
+    pcall(getMouseLockController)
+end)
+
+local function suppressShiftLockCursor()
+    pcall(function()
+        local playerScripts = LocalPlayer:FindFirstChild("PlayerScripts")
+        if playerScripts then
+            local pm = playerScripts:FindFirstChild("PlayerModule")
+            if pm then
+                local cm = pm:FindFirstChild("CameraModule")
+                if cm then
+                    local mlc = cm:FindFirstChild("MouseLockController")
+                    if mlc then
+                        local ci = mlc:FindFirstChild("CursorImage")
+                        if not ci then
+                            ci = Instance.new("StringValue")
+                            ci.Name = "CursorImage"
+                            ci.Parent = mlc
+                        end
+                        if ci:IsA("StringValue") then
+                            ci.Value = "rbxassetid://0"
+                        end
+                    end
+                end
+            end
+        end
+    end)
+
+    local controller = getMouseLockController()
+    if controller then
+        pcall(function()
+            controller.cursorImage = "rbxassetid://0"
+        end)
+    end
+end
+
+local function isShiftLocked()
+    local controller = getMouseLockController()
+    if controller then
+        if controller.GetIsMouseLocked then
+            local ok, locked = pcall(function() return controller:GetIsMouseLocked() end)
+            if ok and type(locked) == "boolean" then return locked end
+        end
+        if controller.isMouseLocked ~= nil then
+            return controller.isMouseLocked == true
+        end
+    end
+    return false
+end
+
+local function setNativeShiftLock(enable)
+    pcall(function() LocalPlayer.DevEnableMouseLock = true end)
+    suppressShiftLockCursor()
+    local controller = getMouseLockController()
+    local currentLocked = isShiftLocked()
+
+    if currentLocked == enable then
+        suppressShiftLockCursor()
+        return true
+    end
+
+    -- Debounce rapid microsecond flipping within the same frame
+    local now = os.clock()
+    if (now - lastShiftLockToggleTick) < 0.02 then
+        return false
+    end
+    lastShiftLockToggleTick = now
+
+    if controller then
+        if controller.DoMouseLock then
+            local ok = pcall(function() controller:DoMouseLock(enable) end)
+            if ok and isShiftLocked() == enable then
+                suppressShiftLockCursor()
+                return true
+            end
+        end
+        if controller.OnMouseLockToggled then
+            local ok = pcall(function() controller:OnMouseLockToggled() end)
+            if ok then
+                suppressShiftLockCursor()
+                return true
+            end
+        end
+    end
+
+    -- Secondary fallback via VirtualInputManager ONLY IF controller is missing or failed
+    pcall(function()
+        local VIM = game:GetService("VirtualInputManager")
+        VIM:SendKeyEvent(true, Enum.KeyCode.LeftShift, false, game)
+        task.wait(0.02)
+        VIM:SendKeyEvent(false, Enum.KeyCode.LeftShift, false, game)
+    end)
+    suppressShiftLockCursor()
+    return true
+end
+
+-- Suppress the default middle Roblox shiftlock icon so only the Xbox dot is visible
+task.spawn(function()
+    suppressShiftLockCursor()
+    pcall(function()
+        local mouse = LocalPlayer:GetMouse()
+        if mouse then
+            mouse:GetPropertyChangedSignal("Icon"):Connect(function()
+                if Settings.AutoShiftlock and Settings.HideRobloxCursor then
+                    if mouse.Icon == "rbxasset://textures/MouseLockedCursor.png" or mouse.Icon ~= "" then
+                        mouse.Icon = ""
+                    end
+                end
+            end)
+        end
+    end)
+end)
+
+local function syncCursorVisibility(enable)
+    if CursorFrame then
+        CursorFrame.Visible = enable
+    end
+
+    if enable then
+        snapMouseToCrosshair()
+        suppressShiftLockCursor()
+        pcall(function()
+            if Settings.HideRobloxCursor then
+                UserInputService.MouseIconEnabled = false
+            end
+            local ok = pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition end)
+            if not ok or UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCurrentPosition then
+                pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter end)
+            end
+        end)
+        local hum, _ = getCharacterParts()
+        if hum then
+            hum.AutoRotate = true
+        end
+    else
+        autoShiftLockActive = false
+        setNativeShiftLock(false)
+        pcall(function()
+            UserInputService.MouseIconEnabled = true
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+        end)
+        snapMouseToCrosshair()
+        task.defer(function()
+            task.wait(0.01)
+            snapMouseToCrosshair()
+            task.wait(0.03)
+            snapMouseToCrosshair()
+        end)
+        local hum, _ = getCharacterParts()
+        if hum then
+            hum.AutoRotate = true
+        end
+    end
+end
+
+local JUMP_KEYS = {
+    [Enum.KeyCode.Space] = true,
+    [Enum.KeyCode.ButtonA] = true,
+}
+
+local function triggerShiftlockJump()
+    if not Settings.AutoShiftlock then return end
+
+    local hum, hrp = getCharacterParts()
+    if not hum or not hrp or hum.Health <= 0 then return end
+
+    -- Safe Ground-Snap: only snap character facing direction while grounded
+    -- so jump launches straight towards crosshair/camera with ZERO mid-air CFrame writes!
+    if hum.FloorMaterial ~= Enum.Material.Air then
+        local cam = workspace.CurrentCamera or Camera
+        if cam then
+            local camLook = cam.CFrame.LookVector
+            local flat = Vector3.new(camLook.X, 0, camLook.Z)
+            if flat.Magnitude > 0.001 then
+                local pos = hrp.Position
+                hrp.CFrame = CFrame.lookAt(pos, pos + flat.Unit)
+                hrp.AssemblyAngularVelocity = Vector3.zero
+            end
+        end
+    end
+
+    -- Activate native Shift Lock for mid-air abilities
+    MotionState.lastJumpTick = os.clock()
+    if not isShiftLocked() then
+        autoShiftLockActive = true
+        setNativeShiftLock(true)
+    else
+        autoShiftLockActive = true
+    end
+end
+
+UserInputService.InputBegan:Connect(function(input, gpe)
+    if gpe then return end
+    if JUMP_KEYS[input.KeyCode] then
+        triggerShiftlockJump()
+    end
+end)
+
+UserInputService.JumpRequest:Connect(function()
+    triggerShiftlockJump()
+end)
+
+local function bindCharacter(char)
+    local hum = char:WaitForChild("Humanoid", 5)
+    local hrp = char:WaitForChild("HumanoidRootPart", 5)
+    if not hum or not hrp then return end
+
+    cachedHum = hum
+    cachedHrp = hrp
+
+    -- Zero out the native Roblox jump cooldown immediately on spawn
+    pcall(function() hum.JumpCooldown = 0 end)
+    hum.AutoRotate = true
+
+    -- Release shiftlock immediately upon landing
+    hum.StateChanged:Connect(function(oldState, newState)
+        if newState == Enum.HumanoidStateType.Landed or 
+           ((newState == Enum.HumanoidStateType.Running or newState == Enum.HumanoidStateType.Walking) and hum.FloorMaterial ~= Enum.Material.Air) then
+            if hum.FloorMaterial ~= Enum.Material.Air then
+                if autoShiftLockActive or isShiftLocked() then
+                    autoShiftLockActive = false
+                    setNativeShiftLock(false)
+                end
+                pcall(function() hum.JumpCooldown = 0 end)
+                hum.AutoRotate = true
+            end
+        end
+    end)
+end
+
+if LocalPlayer.Character then
+    bindCharacter(LocalPlayer.Character)
+end
+LocalPlayer.CharacterAdded:Connect(function(char)
+    cachedHum = nil
+    cachedHrp = nil
+    mouseLockController = nil
+    autoShiftLockActive = false
+    task.spawn(function()
+        task.wait(0.15)
+        suppressShiftLockCursor()
+        setNativeShiftLock(false)
+    end)
+    bindCharacter(char)
+    VolleyState.hasHitThisVolley = false
+    VolleyState.receiveCompleted = false
+    VolleyState.lastReceiveTime = 0
+    VolleyState.isArmed = false
+    VolleyState.teammateReceived = false
+    VolleyState.teammateReceivedTime = 0
+    VolleyState.enteredOurSideTick = 0
+    lockedPlayerSide = nil
+end)
+LocalPlayer.CharacterRemoving:Connect(function()
+    cachedHum = nil
+    cachedHrp = nil
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- MAIN LOOPS (OPTIMIZED FOR ZERO LAG)
+-- ═══════════════════════════════════════════════════════════
+local renderFrameCount = 0
+
+RunService.RenderStepped:Connect(function()
+    renderFrameCount = renderFrameCount + 1
+
+    -- Auto Intercepts: every frame for 0-delay response
+    if Settings.AutoReceive then
+        checkAutoReceive()
+    end
+
+    -- Predict Lines: every 2nd frame (still smooth at 30 Hz updates)
+    if renderFrameCount % 2 == 0 then
+        updatePredictLines()
+    end
+
+    if Settings.AutoShiftlock then
+        local hum, hrp = getCharacterParts()
+        if hum and hrp and hum.Health > 0 then
+            local isGuiOpen = MainFrame and MainFrame.Visible
+
+            if not isGuiOpen then
+                -- Lock mouse behavior so moving mouse rotates camera freely without holding right click
+                if lockMethodKnown == "current" then
+                    UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition
+                elseif lockMethodKnown == "center" then
+                    UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter
+                else
+                    local ok = pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition end)
+                    if ok and UserInputService.MouseBehavior == Enum.MouseBehavior.LockCurrentPosition then
+                        lockMethodKnown = "current"
+                    else
+                        pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter end)
+                        lockMethodKnown = "center"
+                    end
+                end
+
+                -- Continuously glue cursor to crosshair position every frame if enabled
+                if Settings.StickCursorToCrosshair then
+                    snapMouseToCrosshair()
+                end
+
+                if Settings.HideRobloxCursor and UserInputService.MouseIconEnabled then
+                    UserInputService.MouseIconEnabled = false
+                end
+
+                -- Safety landing backup: release shiftlock if grounded
+                if autoShiftLockActive then
+                    local isGrounded = (hum.FloorMaterial ~= Enum.Material.Air) and 
+                                       (hum:GetState() ~= Enum.HumanoidStateType.Freefall) and 
+                                       (hum:GetState() ~= Enum.HumanoidStateType.Jumping)
+                    if isGrounded and (os.clock() - MotionState.lastJumpTick > 0.25) then
+                        autoShiftLockActive = false
+                        setNativeShiftLock(false)
+                        hum.AutoRotate = true
+                    end
+                end
+
+            end
+        end
+    end
+end)
+
+local lastMaintenanceTick = 0
+RunService.Heartbeat:Connect(function()
+    if Settings.SmartVolley then updateVolleyState() end
+    if Settings.AutoJumpSet then checkAutoJumpSet() end
+    if Settings.AutoReceive then checkAutoReceive() end
+
+    -- Low-frequency maintenance (runs once per second instead of 60 times/sec to eliminate frame drops)
+    local now = os.clock()
+    if (now - lastMaintenanceTick) >= 1.0 then
+        lastMaintenanceTick = now
+        if Settings.HitboxExtender then
+            updateHitboxes()
+        end
+    end
+end)
+
+-- ═══════════════════════════════════════════════════════════
+-- 🎨 ALL-IN-ONE LIGHTWEIGHT MINIMAL GUI
+-- ═══════════════════════════════════════════════════════════
+local function purgeAllExistingGuis()
+    local containers = {}
+    pcall(function() if gethui then table.insert(containers, gethui()) end end)
+    pcall(function() table.insert(containers, game:GetService("CoreGui")) end)
+    pcall(function() table.insert(containers, LocalPlayer:FindFirstChild("PlayerGui")) end)
+
+    for _, c in ipairs(containers) do
+        if c then
+            for _, name in ipairs({"VeyraLightGui", "AutoShiftlockGui", "CleanCircleCursor", "CleanDotCursor"}) do
+                local found = c:FindFirstChild(name)
+                while found do
+                    pcall(function() found:Destroy() end)
+                    found = c:FindFirstChild(name)
+                end
+            end
+        end
+    end
+end
+purgeAllExistingGuis()
+
+local parentGui = nil
+pcall(function()
+    parentGui = (gethui and gethui()) or game:GetService("CoreGui")
+end)
+if not parentGui then
+    parentGui = LocalPlayer:WaitForChild("PlayerGui")
+end
+
+local ScreenGui = Instance.new("ScreenGui")
+ScreenGui.Name = "VeyraLightGui"
+ScreenGui.ResetOnSpawn = false
+ScreenGui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling
+ScreenGui.Parent = parentGui
+
+-- ═══════════════════════════════════════════════════════════
+-- CLEAN DOT CURSOR (NO CIRCLES, NO ARROWS, NO TICKS)
+-- ═══════════════════════════════════════════════════════════
+CursorFrame = Instance.new("Frame")
+CursorFrame.Name = "CleanDotCursor"
+CursorFrame.AnchorPoint = Vector2.new(0.5, 0.5)
+CursorFrame.Position = UDim2.new(0.5, 0, Settings.CursorYScale, 0) -- HIGHER
+CursorFrame.Size = UDim2.new(0, Settings.CursorDotSize, 0, Settings.CursorDotSize)
+CursorFrame.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+CursorFrame.BackgroundTransparency = 0
+CursorFrame.BorderSizePixel = 0
+CursorFrame.Visible = Settings.AutoShiftlock
+CursorFrame.Parent = ScreenGui
+
+local DotCorner = Instance.new("UICorner")
+DotCorner.CornerRadius = UDim.new(1, 0) -- Perfect round dot
+DotCorner.Parent = CursorFrame
+
+local DotStroke = Instance.new("UIStroke")
+DotStroke.Color = Color3.fromRGB(0, 0, 0)
+DotStroke.Transparency = 0.35
+DotStroke.Thickness = 1.2
+DotStroke.Parent = CursorFrame
+
+-- ═══════════════════════════════════════════════════════════
+-- 🟢 / 🔴 SWEET HITBOX STATUS INDICATOR (TOP-LEFT SCREEN)
+-- ═══════════════════════════════════════════════════════════
+local StatusIndicatorFrame = Instance.new("Frame")
+StatusIndicatorFrame.Name = "SweetHitboxIndicator"
+StatusIndicatorFrame.AnchorPoint = Vector2.new(0, 0)
+StatusIndicatorFrame.Position = UDim2.new(0, 18, 0, 18)
+StatusIndicatorFrame.Size = UDim2.new(0, 26, 0, 26)
+StatusIndicatorFrame.BackgroundColor3 = Color3.fromRGB(16, 18, 26)
+StatusIndicatorFrame.BorderSizePixel = 0
+StatusIndicatorFrame.ZIndex = 100
+StatusIndicatorFrame.Visible = Settings.ShowStatusIndicator ~= false
+StatusIndicatorFrame.Parent = ScreenGui
+
+local IndCorner = Instance.new("UICorner")
+IndCorner.CornerRadius = UDim.new(1, 0)
+IndCorner.Parent = StatusIndicatorFrame
+
+local IndStroke = Instance.new("UIStroke")
+IndStroke.Thickness = 1.6
+IndStroke.Color = Settings.SuperSpike and Color3.fromRGB(0, 220, 120) or Color3.fromRGB(240, 50, 50)
+IndStroke.Parent = StatusIndicatorFrame
+
+local InnerDot = Instance.new("Frame")
+InnerDot.Name = "InnerDot"
+InnerDot.AnchorPoint = Vector2.new(0.5, 0.5)
+InnerDot.Position = UDim2.new(0.5, 0, 0.5, 0)
+InnerDot.Size = UDim2.new(0, 14, 0, 14)
+InnerDot.BackgroundColor3 = Settings.SuperSpike and Color3.fromRGB(0, 255, 120) or Color3.fromRGB(255, 50, 50)
+InnerDot.BorderSizePixel = 0
+InnerDot.ZIndex = 101
+InnerDot.Parent = StatusIndicatorFrame
+
+local DotCorner2 = Instance.new("UICorner")
+DotCorner2.CornerRadius = UDim.new(1, 0)
+DotCorner2.Parent = InnerDot
+
+local DotGlow = Instance.new("UIStroke")
+DotGlow.Thickness = 2
+DotGlow.Transparency = 0.4
+DotGlow.Color = Settings.SuperSpike and Color3.fromRGB(100, 255, 170) or Color3.fromRGB(255, 120, 120)
+DotGlow.Parent = InnerDot
+
+local IndBtn = Instance.new("TextButton")
+IndBtn.Size = UDim2.new(1, 0, 1, 0)
+IndBtn.BackgroundTransparency = 1
+IndBtn.Text = ""
+IndBtn.ZIndex = 102
+IndBtn.Parent = StatusIndicatorFrame
+
+local function updateSweetHitboxIndicator()
+    if not InnerDot or not IndStroke then return end
+    local on = Settings.SuperSpike
+    InnerDot.BackgroundColor3 = on and Color3.fromRGB(0, 255, 120) or Color3.fromRGB(255, 50, 50)
+    IndStroke.Color = on and Color3.fromRGB(0, 220, 120) or Color3.fromRGB(240, 50, 50)
+    if DotGlow then
+        DotGlow.Color = on and Color3.fromRGB(100, 255, 170) or Color3.fromRGB(255, 120, 120)
+    end
+    if StatusIndicatorFrame then
+        StatusIndicatorFrame.Visible = Settings.ShowStatusIndicator ~= false
+    end
+end
+
+-- Main Window
+MainFrame = Instance.new("Frame")
+MainFrame.Name = "MainFrame"
+MainFrame.Size = UDim2.new(0, 246, 0, 440)
+MainFrame.Position = UDim2.new(0, 25, 0.30, 0)
+MainFrame.BackgroundColor3 = Color3.fromRGB(18, 20, 26)
+MainFrame.BorderSizePixel = 0
+MainFrame.Active = true
+MainFrame.Visible = false
+MainFrame.Parent = ScreenGui
+
+local MainCorner = Instance.new("UICorner")
+MainCorner.CornerRadius = UDim.new(0, 10)
+MainCorner.Parent = MainFrame
+
+local MainStroke = Instance.new("UIStroke")
+MainStroke.Color = Color3.fromRGB(45, 50, 65)
+MainStroke.Thickness = 1.2
+MainStroke.Parent = MainFrame
+
+-- Top Drag Title Bar
+local TitleBar = Instance.new("Frame")
+TitleBar.Name = "TitleBar"
+TitleBar.Size = UDim2.new(1, 0, 0, 32)
+TitleBar.BackgroundColor3 = Color3.fromRGB(24, 27, 36)
+TitleBar.BorderSizePixel = 0
+TitleBar.Parent = MainFrame
+
+local TitleCorner = Instance.new("UICorner")
+TitleCorner.CornerRadius = UDim.new(0, 10)
+TitleCorner.Parent = TitleBar
+
+local TitleCover = Instance.new("Frame")
+TitleCover.Size = UDim2.new(1, 0, 0, 10)
+TitleCover.Position = UDim2.new(0, 0, 1, -10)
+TitleCover.BackgroundColor3 = Color3.fromRGB(24, 27, 36)
+TitleCover.BorderSizePixel = 0
+TitleCover.Parent = TitleBar
+
+local TitleLabel = Instance.new("TextLabel")
+TitleLabel.Size = UDim2.new(1, -65, 1, 0)
+TitleLabel.Position = UDim2.new(0, 12, 0, 0)
+TitleLabel.BackgroundTransparency = 1
+TitleLabel.Text = "⚡ Veyra Mini v3"
+TitleLabel.TextColor3 = Color3.fromRGB(235, 240, 255)
+TitleLabel.Font = Enum.Font.GothamBold
+TitleLabel.TextSize = 12
+TitleLabel.TextXAlignment = Enum.TextXAlignment.Left
+TitleLabel.Parent = TitleBar
+
+-- Minimize button
+local MinBtn = Instance.new("TextButton")
+MinBtn.Size = UDim2.new(0, 24, 0, 24)
+MinBtn.Position = UDim2.new(1, -54, 0, 4)
+MinBtn.BackgroundColor3 = Color3.fromRGB(32, 36, 48)
+MinBtn.Text = "-"
+MinBtn.TextColor3 = Color3.fromRGB(200, 210, 230)
+MinBtn.Font = Enum.Font.GothamBold
+MinBtn.TextSize = 14
+MinBtn.Parent = TitleBar
+
+local MinCorner = Instance.new("UICorner")
+MinCorner.CornerRadius = UDim.new(0, 6)
+MinCorner.Parent = MinBtn
+
+-- Close / Hide GUI button
+local CloseBtn = Instance.new("TextButton")
+CloseBtn.Size = UDim2.new(0, 24, 0, 24)
+CloseBtn.Position = UDim2.new(1, -26, 0, 4)
+CloseBtn.BackgroundColor3 = Color3.fromRGB(44, 28, 34)
+CloseBtn.Text = "×"
+CloseBtn.TextColor3 = Color3.fromRGB(255, 140, 150)
+CloseBtn.Font = Enum.Font.GothamBold
+CloseBtn.TextSize = 15
+CloseBtn.Parent = TitleBar
+
+local CloseCorner = Instance.new("UICorner")
+CloseCorner.CornerRadius = UDim.new(0, 6)
+CloseCorner.Parent = CloseBtn
+
+CloseBtn.MouseButton1Click:Connect(function()
+    MainFrame.Visible = false
+end)
+
+MainFrame:GetPropertyChangedSignal("Visible"):Connect(function()
+    if MainFrame.Visible then
+        pcall(function()
+            UserInputService.MouseBehavior = Enum.MouseBehavior.Default
+            UserInputService.MouseIconEnabled = true
+            local mouse = LocalPlayer:GetMouse()
+            if mouse and mouse.Icon == "rbxassetid://0" then
+                mouse.Icon = ""
+            end
+        end)
+    else
+        if Settings.AutoShiftlock then
+            pcall(function()
+                if Settings.HideRobloxCursor then
+                    UserInputService.MouseIconEnabled = false
+                end
+                local ok = pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.LockCurrentPosition end)
+                if not ok or UserInputService.MouseBehavior ~= Enum.MouseBehavior.LockCurrentPosition then
+                    pcall(function() UserInputService.MouseBehavior = Enum.MouseBehavior.LockCenter end)
+                end
+            end)
+        end
+    end
+end)
+
+-- Status Badge
+local StatusBadge = Instance.new("TextLabel")
+StatusBadge.Name = "StatusBadge"
+StatusBadge.Size = UDim2.new(1, -20, 0, 20)
+StatusBadge.Position = UDim2.new(0, 10, 0, 38)
+StatusBadge.BackgroundColor3 = Color3.fromRGB(26, 30, 42)
+StatusBadge.Text = "STATUS: WAITING"
+StatusBadge.TextColor3 = Color3.fromRGB(150, 160, 185)
+StatusBadge.Font = Enum.Font.GothamMedium
+StatusBadge.TextSize = 10
+StatusBadge.Parent = MainFrame
+statusBadgeRef = StatusBadge
+
+local StatusCorner = Instance.new("UICorner")
+StatusCorner.CornerRadius = UDim.new(0, 6)
+StatusCorner.Parent = StatusBadge
+
+-- Scrolling Container
+local ScrollContainer = Instance.new("ScrollingFrame")
+ScrollContainer.Name = "ScrollContainer"
+ScrollContainer.Size = UDim2.new(1, -12, 1, -70)
+ScrollContainer.Position = UDim2.new(0, 6, 0, 64)
+ScrollContainer.BackgroundTransparency = 1
+ScrollContainer.BorderSizePixel = 0
+ScrollContainer.ScrollBarThickness = 3
+ScrollContainer.ScrollBarImageColor3 = Color3.fromRGB(60, 70, 95)
+ScrollContainer.AutomaticCanvasSize = Enum.AutomaticSize.Y
+ScrollContainer.CanvasSize = UDim2.new(0, 0, 0, 0)
+ScrollContainer.Parent = MainFrame
+
+local UIList = Instance.new("UIListLayout")
+UIList.Padding = UDim.new(0, 5)
+UIList.SortOrder = Enum.SortOrder.LayoutOrder
+UIList.Parent = ScrollContainer
+
+-- Toggle Builder (with auto-save on change)
+local function createToggle(name, labelText, defaultVal, order, onToggle)
+    local Btn = Instance.new("TextButton")
+    Btn.Name = name
+    Btn.Size = UDim2.new(1, -8, 0, 34)
+    Btn.BackgroundColor3 = defaultVal and Color3.fromRGB(28, 70, 45) or Color3.fromRGB(32, 35, 46)
+    Btn.Text = ""
+    Btn.AutoButtonColor = false
+    Btn.LayoutOrder = order
+    Btn.Parent = ScrollContainer
+
+    local BtnCorner = Instance.new("UICorner")
+    BtnCorner.CornerRadius = UDim.new(0, 8)
+    BtnCorner.Parent = Btn
+
+    local BtnStroke = Instance.new("UIStroke")
+    BtnStroke.Color = defaultVal and Color3.fromRGB(50, 180, 100) or Color3.fromRGB(52, 56, 70)
+    BtnStroke.Thickness = 1
+    BtnStroke.Parent = Btn
+
+    local Label = Instance.new("TextLabel")
+    Label.Size = UDim2.new(0.68, 0, 1, 0)
+    Label.Position = UDim2.new(0, 10, 0, 0)
+    Label.BackgroundTransparency = 1
+    Label.Text = labelText
+    Label.TextColor3 = Color3.fromRGB(225, 230, 245)
+    Label.Font = Enum.Font.GothamSemibold
+    Label.TextSize = 11
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.Parent = Btn
+
+    local StateIndicator = Instance.new("TextLabel")
+    StateIndicator.Size = UDim2.new(0.32, -10, 1, 0)
+    StateIndicator.Position = UDim2.new(0.68, 0, 0, 0)
+    StateIndicator.BackgroundTransparency = 1
+    StateIndicator.Text = defaultVal and "ON" or "OFF"
+    StateIndicator.TextColor3 = defaultVal and Color3.fromRGB(80, 255, 140) or Color3.fromRGB(150, 155, 170)
+    StateIndicator.Font = Enum.Font.GothamBold
+    StateIndicator.TextSize = 11
+    StateIndicator.TextXAlignment = Enum.TextXAlignment.Right
+    StateIndicator.Parent = Btn
+
+    local active = defaultVal
+
+    local function applyVisual()
+        Btn.BackgroundColor3 = active and Color3.fromRGB(28, 70, 45) or Color3.fromRGB(32, 35, 46)
+        BtnStroke.Color = active and Color3.fromRGB(50, 180, 100) or Color3.fromRGB(52, 56, 70)
+        StateIndicator.Text = active and "ON" or "OFF"
+        StateIndicator.TextColor3 = active and Color3.fromRGB(80, 255, 140) or Color3.fromRGB(150, 155, 170)
+    end
+
+    Btn.MouseButton1Click:Connect(function()
+        active = not active
+        onToggle(active)
+        applyVisual()
+        saveSettings(Settings)
+    end)
+
+    return {
+        Set = function(val)
+            active = val
+            onToggle(active)
+            applyVisual()
+            saveSettings(Settings)
+        end,
+        Get = function() return active end,
+        SetText = function(txt)
+            Label.Text = txt
+        end
+    }
+end
+
+-- Create Toggles
+local toggleReceive = createToggle("RecToggle", "🏐 Auto Receive [" .. (Settings.ReceiveKey and Settings.ReceiveKey.Name or "B") .. "]", Settings.AutoReceive, 1, function(v)
+    Settings.AutoReceive = v
+end)
+
+local toggleJumpSet = createToggle("JumpSetToggle", "⚡ Auto Jump Set [" .. (Settings.JumpSetKey and Settings.JumpSetKey.Name or "V") .. "]", Settings.AutoJumpSet, 2, function(v)
+    Settings.AutoJumpSet = v
+end)
+
+local toggleSuperSpike = createToggle("SuperSpikeToggle", "🔥 Super Spike [" .. (Settings.SuperSpikeKey and Settings.SuperSpikeKey.Name or "X") .. "]", Settings.SuperSpike, 3, function(v)
+    Settings.SuperSpike = v
+    if updateSweetHitboxIndicator then
+        updateSweetHitboxIndicator()
+    end
+end)
+
+local toggleShiftlock = createToggle("ShiftlockToggle", "🎯 Xbox Shiftlock [" .. (Settings.ShiftlockKey and Settings.ShiftlockKey.Name or "LeftAlt") .. "]", Settings.AutoShiftlock, 4, function(v)
+    Settings.AutoShiftlock = v
+    syncCursorVisibility(v)
+end)
+
+local toggleFreeSpin = createToggle("FreeSpinToggle", "🌀 Ground Spin (Bait)", Settings.FreeSpinOnGround, 5, function(v)
+    Settings.FreeSpinOnGround = v
+    local hum, _ = getCharacterParts()
+    if hum and v then
+        hum.AutoRotate = true
+    end
+end)
+
+local toggleAirLock = createToggle("AirLockToggle", "🔒 Lock Turn in Air", Settings.LockTurnInAir, 6, function(v)
+    Settings.LockTurnInAir = v
+end)
+
+local toggleJumpCursor = createToggle("JumpCursorToggle", "🚀 Jump Towards Cursor", Settings.JumpTowardsCursor, 7, function(v)
+    Settings.JumpTowardsCursor = v
+end)
+
+local toggleHitbox = createToggle("HitboxToggle", "📦 Hitbox Extender", Settings.HitboxExtender, 8, function(v)
+    Settings.HitboxExtender = v
+    if v then
+        pcall(updateHitboxes)
+    else
+        pcall(removeHitboxes)
+    end
+end)
+
+local toggleSphereVis = createToggle("SphereVisToggle", "👁️ Show Green Sphere", Settings.ShowHitboxSphere, 9, function(v)
+    Settings.ShowHitboxSphere = v
+    pcall(updateHitboxes)
+end)
+
+local toggleLookLines = createToggle("LookLinesToggle", "👁️ Predict Aim (Lines)", Settings.OpponentLookLines, 10, function(v)
+    Settings.OpponentLookLines = v
+    if not v then
+        removeAllPredictLines()
+    end
+end)
+
+local toggleStickCursor = createToggle("StickCursorToggle", "🔒 Stick Cursor to Crosshair", Settings.StickCursorToCrosshair, 11, function(v)
+    Settings.StickCursorToCrosshair = v
+end)
+
+local toggleCircleIndicator = createToggle("CircleIndicatorToggle", "👁️ Status Circle (Top-Left)", Settings.ShowStatusIndicator, 12, function(v)
+    Settings.ShowStatusIndicator = v
+    if updateSweetHitboxIndicator then
+        updateSweetHitboxIndicator()
+    end
+end)
+
+local toggleSmartVolley = createToggle("SmartVolleyToggle", "🛡️ Smart Volley (1-Touch)", Settings.SmartVolley, 13, function(v)
+    Settings.SmartVolley = v
+end)
+
+if IndBtn then
+    IndBtn.MouseButton1Click:Connect(function()
+        toggleSuperSpike.Set(not toggleSuperSpike.Get())
+        if updateSweetHitboxIndicator then
+            updateSweetHitboxIndicator()
+        end
+    end)
+    IndBtn.MouseButton2Click:Connect(function()
+        if MainFrame then
+            MainFrame.Visible = not MainFrame.Visible
+        end
+    end)
+end
+
+-- Stepper Control (with auto-save, format function, and change callback)
+local function createStepper(labelText, minVal, maxVal, step, defaultVal, order, settingKey, formatFn, onChange)
+    local Frame = Instance.new("Frame")
+    Frame.Name = "Stepper_" .. settingKey
+    Frame.Size = UDim2.new(1, -8, 0, 36)
+    Frame.BackgroundColor3 = Color3.fromRGB(24, 27, 36)
+    Frame.BorderSizePixel = 0
+    Frame.LayoutOrder = order
+    Frame.Parent = ScrollContainer
+
+    local Corner = Instance.new("UICorner")
+    Corner.CornerRadius = UDim.new(0, 8)
+    Corner.Parent = Frame
+
+    local Stroke = Instance.new("UIStroke")
+    Stroke.Color = Color3.fromRGB(50, 56, 72)
+    Stroke.Thickness = 1
+    Stroke.Parent = Frame
+
+    local Label = Instance.new("TextLabel")
+    Label.Size = UDim2.new(0.48, 0, 1, 0)
+    Label.Position = UDim2.new(0, 10, 0, 0)
+    Label.BackgroundTransparency = 1
+    Label.Text = labelText
+    Label.TextColor3 = Color3.fromRGB(220, 225, 240)
+    Label.Font = Enum.Font.GothamSemibold
+    Label.TextSize = 11
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.Parent = Frame
+
+    local MinusBtn = Instance.new("TextButton")
+    MinusBtn.Size = UDim2.new(0, 24, 0, 24)
+    MinusBtn.Position = UDim2.new(0.48, 0, 0.5, -12)
+    MinusBtn.BackgroundColor3 = Color3.fromRGB(36, 40, 54)
+    MinusBtn.Text = "-"
+    MinusBtn.TextColor3 = Color3.fromRGB(230, 235, 255)
+    MinusBtn.Font = Enum.Font.GothamBold
+    MinusBtn.TextSize = 14
+    MinusBtn.Parent = Frame
+
+    local MinusCorner = Instance.new("UICorner")
+    MinusCorner.CornerRadius = UDim.new(0, 5)
+    MinusCorner.Parent = MinusBtn
+
+    local ValLabel = Instance.new("TextLabel")
+    ValLabel.Size = UDim2.new(0, 42, 1, 0)
+    ValLabel.Position = UDim2.new(0.48, 25, 0, 0)
+    ValLabel.BackgroundTransparency = 1
+    ValLabel.Text = formatFn and formatFn(Settings[settingKey]) or tostring(Settings[settingKey])
+    ValLabel.TextColor3 = Color3.fromRGB(80, 255, 140)
+    ValLabel.Font = Enum.Font.GothamBold
+    ValLabel.TextSize = 11
+    ValLabel.Parent = Frame
+
+    local PlusBtn = Instance.new("TextButton")
+    PlusBtn.Size = UDim2.new(0, 24, 0, 24)
+    PlusBtn.Position = UDim2.new(0.48, 68, 0.5, -12)
+    PlusBtn.BackgroundColor3 = Color3.fromRGB(36, 40, 54)
+    PlusBtn.Text = "+"
+    PlusBtn.TextColor3 = Color3.fromRGB(230, 235, 255)
+    PlusBtn.Font = Enum.Font.GothamBold
+    PlusBtn.TextSize = 14
+    PlusBtn.Parent = Frame
+
+    local PlusCorner = Instance.new("UICorner")
+    PlusCorner.CornerRadius = UDim.new(0, 5)
+    PlusCorner.Parent = PlusBtn
+
+    MinusBtn.MouseButton1Click:Connect(function()
+        if Settings[settingKey] > (minVal + 0.0001) then
+            local newVal = math.max(minVal, Settings[settingKey] - step)
+            if step < 1 then
+                newVal = math.round(newVal * 100) / 100
+            end
+            Settings[settingKey] = newVal
+            ValLabel.Text = formatFn and formatFn(newVal) or tostring(newVal)
+            if onChange then onChange(newVal) end
+            saveSettings(Settings)
+        end
+    end)
+
+    PlusBtn.MouseButton1Click:Connect(function()
+        if Settings[settingKey] < (maxVal - 0.0001) then
+            local newVal = math.min(maxVal, Settings[settingKey] + step)
+            if step < 1 then
+                newVal = math.round(newVal * 100) / 100
+            end
+            Settings[settingKey] = newVal
+            ValLabel.Text = formatFn and formatFn(newVal) or tostring(newVal)
+            if onChange then onChange(newVal) end
+            saveSettings(Settings)
+        end
+    end)
+end
+
+-- Line Color Cycler Button
+local function createColorButton(labelText, order)
+    local Btn = Instance.new("TextButton")
+    Btn.Name = "LineColorBtn"
+    Btn.Size = UDim2.new(1, -8, 0, 34)
+    Btn.BackgroundColor3 = Color3.fromRGB(24, 27, 36)
+    Btn.Text = ""
+    Btn.AutoButtonColor = false
+    Btn.LayoutOrder = order
+    Btn.Parent = ScrollContainer
+
+    local BtnCorner = Instance.new("UICorner")
+    BtnCorner.CornerRadius = UDim.new(0, 8)
+    BtnCorner.Parent = Btn
+
+    local BtnStroke = Instance.new("UIStroke")
+    BtnStroke.Color = Color3.fromRGB(50, 56, 72)
+    BtnStroke.Thickness = 1
+    BtnStroke.Parent = Btn
+
+    local Label = Instance.new("TextLabel")
+    Label.Size = UDim2.new(0.55, 0, 1, 0)
+    Label.Position = UDim2.new(0, 10, 0, 0)
+    Label.BackgroundTransparency = 1
+    Label.Text = labelText
+    Label.TextColor3 = Color3.fromRGB(220, 225, 240)
+    Label.Font = Enum.Font.GothamSemibold
+    Label.TextSize = 11
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.Parent = Btn
+
+    local ColorIndicator = Instance.new("TextLabel")
+    ColorIndicator.Size = UDim2.new(0.45, -10, 1, 0)
+    ColorIndicator.Position = UDim2.new(0.55, 0, 0, 0)
+    ColorIndicator.BackgroundTransparency = 1
+    local cur = LINE_COLORS[Settings.LineColorIdx or 1]
+    ColorIndicator.Text = cur.name
+    ColorIndicator.TextColor3 = cur.color
+    ColorIndicator.Font = Enum.Font.GothamBold
+    ColorIndicator.TextSize = 11
+    ColorIndicator.TextXAlignment = Enum.TextXAlignment.Right
+    ColorIndicator.Parent = Btn
+
+    Btn.MouseButton1Click:Connect(function()
+        Settings.LineColorIdx = (Settings.LineColorIdx % #LINE_COLORS) + 1
+        local chosen = LINE_COLORS[Settings.LineColorIdx]
+        Settings.LookLineColor = chosen.color
+        ColorIndicator.Text = chosen.name
+        ColorIndicator.TextColor3 = chosen.color
+        saveSettings(Settings)
+    end)
+end
+
+-- Keybind Rebinding Control
+local function createKeybindButton(labelText, settingKey, order, onChange)
+    local Frame = Instance.new("Frame")
+    Frame.Name = "Keybind_" .. settingKey
+    Frame.Size = UDim2.new(1, -8, 0, 36)
+    Frame.BackgroundColor3 = Color3.fromRGB(24, 27, 36)
+    Frame.BorderSizePixel = 0
+    Frame.LayoutOrder = order
+    Frame.Parent = ScrollContainer
+
+    local Corner = Instance.new("UICorner")
+    Corner.CornerRadius = UDim.new(0, 8)
+    Corner.Parent = Frame
+
+    local Stroke = Instance.new("UIStroke")
+    Stroke.Color = Color3.fromRGB(50, 56, 72)
+    Stroke.Thickness = 1
+    Stroke.Parent = Frame
+
+    local Label = Instance.new("TextLabel")
+    Label.Size = UDim2.new(0.55, 0, 1, 0)
+    Label.Position = UDim2.new(0, 10, 0, 0)
+    Label.BackgroundTransparency = 1
+    Label.Text = labelText
+    Label.TextColor3 = Color3.fromRGB(220, 225, 240)
+    Label.Font = Enum.Font.GothamSemibold
+    Label.TextSize = 11
+    Label.TextXAlignment = Enum.TextXAlignment.Left
+    Label.Parent = Frame
+
+    local BindBtn = Instance.new("TextButton")
+    BindBtn.Size = UDim2.new(0.40, -5, 0, 26)
+    BindBtn.Position = UDim2.new(0.60, 0, 0.5, -13)
+    BindBtn.BackgroundColor3 = Color3.fromRGB(36, 40, 54)
+    local curKey = Settings[settingKey]
+    BindBtn.Text = curKey and ("[" .. curKey.Name .. "]") or "[None]"
+    BindBtn.TextColor3 = Color3.fromRGB(255, 215, 80)
+    BindBtn.Font = Enum.Font.GothamBold
+    BindBtn.TextSize = 11
+    BindBtn.Parent = Frame
+
+    local BtnCorner = Instance.new("UICorner")
+    BtnCorner.CornerRadius = UDim.new(0, 6)
+    BtnCorner.Parent = BindBtn
+
+    local BtnStroke = Instance.new("UIStroke")
+    BtnStroke.Color = Color3.fromRGB(65, 75, 95)
+    BtnStroke.Thickness = 1
+    BtnStroke.Parent = BindBtn
+
+    local isListening = false
+    local listenConn = nil
+
+    BindBtn.MouseButton1Click:Connect(function()
+        if isListening then return end
+        isListening = true
+        BindBtn.Text = "[ Press... ]"
+        BindBtn.BackgroundColor3 = Color3.fromRGB(60, 50, 20)
+        BtnStroke.Color = Color3.fromRGB(255, 200, 50)
+
+        listenConn = UserInputService.InputBegan:Connect(function(input, gpe)
+            if input.UserInputType == Enum.UserInputType.Keyboard then
+                if input.KeyCode ~= Enum.KeyCode.Unknown then
+                    if input.KeyCode ~= Enum.KeyCode.Escape then
+                        Settings[settingKey] = input.KeyCode
+                        if onChange then onChange(input.KeyCode) end
+                        saveSettings(Settings)
+                    end
+                    BindBtn.Text = "[" .. Settings[settingKey].Name .. "]"
+                    BindBtn.BackgroundColor3 = Color3.fromRGB(36, 40, 54)
+                    BtnStroke.Color = Color3.fromRGB(65, 75, 95)
+                    isListening = false
+                    if listenConn then
+                        listenConn:Disconnect()
+                        listenConn = nil
+                    end
+                end
+            end
+        end)
+    end)
+end
+
+-- Customization Steppers & Controls
+createStepper("📏 Hitbox Size", 4, 30, 2, Settings.HitboxSize, 14, "HitboxSize", function(v) return tostring(v) end, function() pcall(updateHitboxes) end)
+
+createStepper("📏 Line Length", 15, 90, 5, Settings.LookLineLength, 15, "LookLineLength", function(v) return tostring(v) .. "s" end)
+
+createStepper("🎯 Dot Height", 0.15, 0.55, 0.02, Settings.CursorYScale, 16, "CursorYScale", function(v) return string.format("%.0f%%", v * 100) end, function(v)
+    if CursorFrame then
+        CursorFrame.Position = UDim2.new(0.5, 0, v, 0)
+    end
+end)
+
+createColorButton("🎨 Line Color", 17)
+
+-- Customizable Keybind Controls
+createKeybindButton("🔥 Super Spike Key", "SuperSpikeKey", 18, function(k)
+    toggleSuperSpike.SetText("🔥 Super Spike [" .. k.Name .. "]")
+end)
+
+createKeybindButton("🏐 Auto Receive Key", "ReceiveKey", 19, function(k)
+    toggleReceive.SetText("🏐 Auto Receive [" .. k.Name .. "]")
+end)
+
+createKeybindButton("⚡ Auto Jump Set Key", "JumpSetKey", 20, function(k)
+    toggleJumpSet.SetText("⚡ Auto Jump Set [" .. k.Name .. "]")
+end)
+
+createKeybindButton("🎯 Shiftlock Key", "ShiftlockKey", 21, function(k)
+    toggleShiftlock.SetText("🎯 Shiftlock [" .. k.Name .. "]")
+end)
+
+createKeybindButton("🖥️ Toggle GUI Key", "GuiToggleKey", 22)
+
+-- Minimize logic
+local isMinimized = false
+MinBtn.MouseButton1Click:Connect(function()
+    isMinimized = not isMinimized
+    MinBtn.Text = isMinimized and "+" or "-"
+    ScrollContainer.Visible = not isMinimized
+    StatusBadge.Visible = not isMinimized
+    MainFrame.Size = isMinimized and UDim2.new(0, 246, 0, 32) or UDim2.new(0, 246, 0, 440)
+end)
+
+-- Make GUI Draggable
+local dragging = false
+local dragInput, dragStart, startPos
+
+TitleBar.InputBegan:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseButton1 then
+        dragging = true
+        dragStart = input.Position
+        startPos = MainFrame.Position
+
+        input.Changed:Connect(function()
+            if input.UserInputState == Enum.UserInputState.End then
+                dragging = false
+            end
+        end)
+    end
+end)
+
+TitleBar.InputChanged:Connect(function(input)
+    if input.UserInputType == Enum.UserInputType.MouseMovement then
+        dragInput = input
+    end
+end)
+
+UserInputService.InputChanged:Connect(function(input)
+    if input == dragInput and dragging then
+        local delta = input.Position - dragStart
+        MainFrame.Position = UDim2.new(
+            startPos.X.Scale,
+            startPos.X.Offset + delta.X,
+            startPos.Y.Scale,
+            startPos.Y.Offset + delta.Y
+        )
+    end
+end)
+
+-- Hotkey Listeners (All Keybinds Fully Customizable)
+UserInputService.InputBegan:Connect(function(input, gameProcessed)
+    if gameProcessed then return end
+    if input.KeyCode == Settings.ReceiveKey then
+        toggleReceive.Set(not toggleReceive.Get())
+    elseif input.KeyCode == Settings.JumpSetKey then
+        toggleJumpSet.Set(not toggleJumpSet.Get())
+    elseif input.KeyCode == Settings.ShiftlockKey then
+        toggleShiftlock.Set(not toggleShiftlock.Get())
+    elseif input.KeyCode == Settings.SuperSpikeKey then
+        toggleSuperSpike.Set(not toggleSuperSpike.Get())
+        if updateSweetHitboxIndicator then
+            updateSweetHitboxIndicator()
+        end
+    elseif input.KeyCode == Settings.GuiToggleKey then
+        MainFrame.Visible = not MainFrame.Visible
+    end
+end)
+
+-- Initial Sync
+syncCursorVisibility(Settings.AutoShiftlock)
+pcall(updateHitboxes)
+if updateSweetHitboxIndicator then
+    updateSweetHitboxIndicator()
+end
+saveSettings(Settings) -- save initial state
+print("[Veyra Mini v3] Loaded -- Lag-Free, Super Spike Keybind, Status Circle, Glued Cursor, Auto-Save active!")
